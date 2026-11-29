@@ -1,143 +1,180 @@
 // json.x —— JSON 解析与序列化（std 根目录模块）
 // 用法：import std.json;   std.json.parse(s) / std.json.stringify(v)
 // 表示：对象->dict（键字符串），数组->array，字符串->str，数字->int/float，true/false->bool，null->字符串 "__null__"
-// 说明：JSON 数字超出 i32 范围可能溢出；\uXXXX 转义不支持（跳过）；dict 键必须为字符串
+// 说明：JSON 数字超出 i32 自动转为 i64；\uXXXX 转义已支持（含代理对）；dict 键必须为字符串
+//       解析游标作为参数显式传递（函数返回 [值, 新pos]），无模块级状态，可重入
 
-let jpos = 0;  // 解析游标（模块级，函数内经 std.json.jpos 访问）
-
-// 跳过空白
-fn skip_ws(s) {
+// 内部：跳过空白，返回新游标
+fn _ws(s, pos) {
     let n = len(s);
-    let go = 1;
-    while go == 1 and std.json.jpos < n {
-        let c = substr(s, std.json.jpos, 1);
+    while pos < n {
+        let c = substr(s, pos, 1);
         if c == " " or c == "\t" or c == "\n" or c == "\r" {
-            std.json.jpos = std.json.jpos + 1;
+            pos = pos + 1;
         } else {
-            go = 0;
+            break;
         }
     }
+    pos
 }
 
-// 解析 JSON 字符串（当前游标在 " 处）
-fn parse_string(s) {
+// 内部：解析 JSON 字符串（pos 指向开头 "），返回 [字符串, 新pos]
+fn _string(s, pos) {
     let n = len(s);
-    std.json.jpos = std.json.jpos + 1;  // 跳过开头 "
+    pos = pos + 1;  // 跳过开头 "
     let out = "";
-    while std.json.jpos < n {
-        let c = substr(s, std.json.jpos, 1);
+    while pos < n {
+        let c = substr(s, pos, 1);
         if c == "\"" {
-            std.json.jpos = std.json.jpos + 1;
-            return out;
+            return [out, pos + 1];
         }
         if c == "\\" {
-            let e = substr(s, std.json.jpos + 1, 1);
-            std.json.jpos = std.json.jpos + 2;
+            let e = substr(s, pos + 1, 1);
+            pos = pos + 2;
             if e == "n" { out = out + "\n"; }
             elif e == "t" { out = out + "\t"; }
             elif e == "r" { out = out + "\r"; }
             elif e == "\"" { out = out + "\""; }
             elif e == "\\" { out = out + "\\"; }
             elif e == "/" { out = out + "/"; }
-            elif e == "u" { std.json.jpos = std.json.jpos + 4; }
+            elif e == "u" {
+                let r = std.json._unicode(s, pos);
+                out = out + r[0];
+                pos = r[1];
+            }
         } else {
             out = out + c;
-            std.json.jpos = std.json.jpos + 1;
+            pos = pos + 1;
         }
     }
-    out
+    [out, pos]
 }
 
-// 解析数字
-fn parse_number(s) {
+// 内部：\uXXXX 转义（含代理对），pos 指向 u 后第 1 位，返回 [字符, 新pos]
+fn _unicode(s, pos) {
+    let hex = "0123456789abcdefABCDEF";
+    let cp = 0;
+    let k = 0;
+    while k < 4 {
+        let hc = substr(s, pos + k, 1);
+        let hv = index_of(hex, hc);
+        if hv >= 0 {
+            if hv >= 16 { hv = hv - 6; }
+            cp = cp * 16 + hv;
+        }
+        k = k + 1;
+    }
+    pos = pos + 4;
+    // 高代理 + \uDC00..\uDFFF 低代理 -> 合并码点
+    if cp >= 55296 and cp <= 56319 and pos + 6 <= len(s) and substr(s, pos, 1) == "\\" and substr(s, pos + 1, 1) == "u" {
+        let lo = 0;
+        let k2 = 0;
+        while k2 < 4 {
+            let hc = substr(s, pos + 2 + k2, 1);
+            let hv = index_of(hex, hc);
+            if hv >= 0 {
+                if hv >= 16 { hv = hv - 6; }
+                lo = lo * 16 + hv;
+            }
+            k2 = k2 + 1;
+        }
+        if lo >= 56320 and lo <= 57343 {
+            cp = 65536 + (cp - 55296) * 1024 + (lo - 56320);
+            pos = pos + 6;
+        }
+    }
+    [chr(cp), pos]
+}
+
+// 内部：解析数字，返回 [数值, 新pos]
+fn _number(s, pos) {
     let n = len(s);
-    let start = std.json.jpos;
-    let c = substr(s, std.json.jpos, 1);
-    if c == "-" { std.json.jpos = std.json.jpos + 1; }
+    let start = pos;
+    let c = substr(s, pos, 1);
+    if c == "-" { pos = pos + 1; }
     let go = 1;
-    while go == 1 and std.json.jpos < n {
-        let ch = substr(s, std.json.jpos, 1);
+    while go == 1 and pos < n {
+        let ch = substr(s, pos, 1);
         if index_of("0123456789.eE+-", ch) >= 0 {
-            std.json.jpos = std.json.jpos + 1;
+            pos = pos + 1;
         } else {
             go = 0;
         }
     }
-    str_to_num(substr(s, start, std.json.jpos - start))
+    [str_to_num(substr(s, start, pos - start)), pos]
 }
 
-// 解析数组
-fn parse_array(s) {
+// 内部：解析数组，返回 [数组, 新pos]
+fn _array(s, pos) {
     let arr = [];
-    std.json.jpos = std.json.jpos + 1;  // [
-    std.json.skip_ws(s);
-    if substr(s, std.json.jpos, 1) == "]" {
-        std.json.jpos = std.json.jpos + 1;
-        return arr;
+    pos = pos + 1;  // [
+    pos = std.json._ws(s, pos);
+    if substr(s, pos, 1) == "]" {
+        return [arr, pos + 1];
     }
     let go = 1;
     while go == 1 {
-        arr = arr + [std.json.parse_value(s)];
-        std.json.skip_ws(s);
-        let sep = substr(s, std.json.jpos, 1);
+        let r = std.json._value(s, pos);
+        arr = arr + [r[0]];
+        pos = std.json._ws(s, r[1]);
+        let sep = substr(s, pos, 1);
         if sep == "," {
-            std.json.jpos = std.json.jpos + 1;
+            pos = pos + 1;
         } else {
-            if sep == "]" { std.json.jpos = std.json.jpos + 1; }
+            if sep == "]" { pos = pos + 1; }
             go = 0;
         }
     }
-    arr
+    [arr, pos]
 }
 
-// 解析对象
-fn parse_dict(s) {
+// 内部：解析对象，返回 [dict, 新pos]
+fn _dict(s, pos) {
     let d = {};
-    std.json.jpos = std.json.jpos + 1;  // {
-    std.json.skip_ws(s);
-    if substr(s, std.json.jpos, 1) == "}" {
-        std.json.jpos = std.json.jpos + 1;
-        return d;
+    pos = pos + 1;  // {
+    pos = std.json._ws(s, pos);
+    if substr(s, pos, 1) == "}" {
+        return [d, pos + 1];
     }
     let go = 1;
     while go == 1 {
-        std.json.skip_ws(s);
-        let key = std.json.parse_string(s);
-        std.json.skip_ws(s);
-        if substr(s, std.json.jpos, 1) == ":" { std.json.jpos = std.json.jpos + 1; }
-        std.json.skip_ws(s);
-        let val = std.json.parse_value(s);
-        d[key] = val;
-        std.json.skip_ws(s);
-        let sep = substr(s, std.json.jpos, 1);
+        pos = std.json._ws(s, pos);
+        let kr = std.json._string(s, pos);
+        let key = kr[0];
+        pos = std.json._ws(s, kr[1]);
+        if substr(s, pos, 1) == ":" { pos = pos + 1; }
+        pos = std.json._ws(s, pos);
+        let vr = std.json._value(s, pos);
+        d[key] = vr[0];
+        pos = std.json._ws(s, vr[1]);
+        let sep = substr(s, pos, 1);
         if sep == "," {
-            std.json.jpos = std.json.jpos + 1;
+            pos = pos + 1;
         } else {
-            if sep == "}" { std.json.jpos = std.json.jpos + 1; }
+            if sep == "}" { pos = pos + 1; }
             go = 0;
         }
     }
-    d
+    [d, pos]
 }
 
-// 解析任意值
-fn parse_value(s) {
-    std.json.skip_ws(s);
-    let c = substr(s, std.json.jpos, 1);
-    if c == "{" { return std.json.parse_dict(s); }
-    if c == "[" { return std.json.parse_array(s); }
-    if c == "\"" { return std.json.parse_string(s); }
-    if c == "t" { std.json.jpos = std.json.jpos + 4; return true; }
-    if c == "f" { std.json.jpos = std.json.jpos + 5; return false; }
-    if c == "n" { std.json.jpos = std.json.jpos + 4; return "__null__"; }
-    std.json.parse_number(s)
+// 内部：解析任意值，返回 [值, 新pos]
+fn _value(s, pos) {
+    pos = std.json._ws(s, pos);
+    let c = substr(s, pos, 1);
+    if c == "{" { return std.json._dict(s, pos); }
+    if c == "[" { return std.json._array(s, pos); }
+    if c == "\"" { return std.json._string(s, pos); }
+    if c == "t" { return [true, pos + 4]; }
+    if c == "f" { return [false, pos + 5]; }
+    if c == "n" { return ["__null__", pos + 4]; }
+    std.json._number(s, pos)
 }
 
 // 解析 JSON 文本 -> 值
 fn parse(s) {
-    std.json.jpos = 0;
-    std.json.skip_ws(s);
-    std.json.parse_value(s)
+    let r = std.json._value(s, 0);
+    r[0]
 }
 
 // 字符串转义（序列化用）
